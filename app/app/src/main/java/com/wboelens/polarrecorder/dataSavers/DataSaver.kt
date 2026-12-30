@@ -81,6 +81,12 @@ abstract class DataSaver(
     }
   }
 
+  // Initialise to continue an interrupted recording
+  open fun resumeSaving(
+      recordingName: String,
+      deviceIdsWithInfo: Map<String, DeviceInfoForDataSaver>,
+  ) = initSaving(recordingName, deviceIdsWithInfo)
+
   // Cleanup resources (if needed) when recording is stopped
   open fun stopSaving() {
     _isInitialized.value = InitializationState.NOT_STARTED

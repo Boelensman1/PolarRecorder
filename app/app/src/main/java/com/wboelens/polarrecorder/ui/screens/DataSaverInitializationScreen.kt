@@ -39,6 +39,9 @@ import com.wboelens.polarrecorder.managers.PreferencesManager
 import com.wboelens.polarrecorder.recording.RecordingOrchestrator
 import com.wboelens.polarrecorder.services.RecordingServiceConnection
 import com.wboelens.polarrecorder.viewModels.DeviceViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,22 +80,24 @@ fun DataSaverInitializationScreen(
     }
   }
 
-  // Initialize data savers
+  // Initialize the data savers and start recording once they are all ready. This deliberately does
+  // not depend on recomposition, which is paused as soon as the user leaves the app.
   LaunchedEffect(Unit) {
-    enabledSavers.forEach { saver -> saver.initSaving(recordingName, deviceIdsWithInfo) }
-  }
-
-  // Check if all savers are initialized
-  val allInitializationStates =
-      enabledSavers.map { it.isInitialized.collectAsState(InitializationState.NOT_STARTED) }
-
-  val allSuccess = allInitializationStates.all { it.value == InitializationState.SUCCESS }
-
-  // Auto-continue when all savers are initialized
-  LaunchedEffect(allSuccess) {
-    if (allSuccess) {
+    var started = false
+    serviceConnection.prepareRecordingService()
+    try {
+      // File creation can take seconds, keep it off the main thread
+      withContext(Dispatchers.IO) {
+        enabledSavers.forEach { saver -> saver.initSaving(recordingName, deviceIdsWithInfo) }
+      }
+      enabledSavers.forEach { saver ->
+        saver.isInitialized.first { it == InitializationState.SUCCESS }
+      }
       serviceConnection.startRecordingService(recordingName, deviceIdsWithInfo)
+      started = true
       onContinue()
+    } finally {
+      if (!started) serviceConnection.cancelPreparation()
     }
   }
 

@@ -7,6 +7,7 @@ import com.wboelens.polarrecorder.dataSavers.DataSavers
 import com.wboelens.polarrecorder.managers.PolarManager
 import com.wboelens.polarrecorder.managers.PreferencesManager
 import com.wboelens.polarrecorder.recording.AndroidAppInfoProvider
+import com.wboelens.polarrecorder.recording.PreferencesSnapshotStore
 import com.wboelens.polarrecorder.recording.RecordingOrchestrator
 import com.wboelens.polarrecorder.services.RecordingService
 import com.wboelens.polarrecorder.services.RecordingServiceConnection
@@ -64,6 +65,7 @@ class PolarRecorderApplication : Application() {
               preferencesManager = preferencesManager,
               dataSavers = _dataSavers!!,
               appInfoProvider = AndroidAppInfoProvider(applicationContext),
+              snapshotStore = PreferencesSnapshotStore(applicationContext),
           )
     }
   }

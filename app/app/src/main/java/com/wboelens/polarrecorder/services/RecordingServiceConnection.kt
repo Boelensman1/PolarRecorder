@@ -45,6 +45,28 @@ class RecordingServiceConnection(private val context: Context) {
     }
   }
 
+  /** Call while the app is in the foreground, before initializing the data savers. */
+  fun prepareRecordingService() {
+    val intent =
+        Intent(context, RecordingService::class.java).apply {
+          action = RecordingService.ACTION_PREPARE_RECORDING
+        }
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+      context.startForegroundService(intent)
+    } else {
+      context.startService(intent)
+    }
+  }
+
+  /** Sent as a start command so that it is always handled after the preparation itself. */
+  fun cancelPreparation() {
+    context.startService(
+        Intent(context, RecordingService::class.java).apply {
+          action = RecordingService.ACTION_CANCEL_PREPARATION
+        }
+    )
+  }
+
   fun startRecordingService(
       recordingName: String,
       deviceIdsWithInfo: Map<String, DeviceInfoForDataSaver>,

@@ -33,6 +33,7 @@ class FileSystemDataSaver(
   private val outputStreams = mutableMapOf<String, Pair<DocumentFile, java.io.OutputStream>>()
   private val filePartNumbers = mutableMapOf<String, Int>()
   private val rotationLocks = mutableMapOf<String, Any>()
+  private var reuseDirectories = false
   private var rotationCheckJob: kotlinx.coroutines.Job? = null
   private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -181,6 +182,25 @@ class FileSystemDataSaver(
     }
   }
 
+  /** Appends to the files of an earlier session instead of creating a new directory. */
+  override fun resumeSaving(
+      recordingName: String,
+      deviceIdsWithInfo: Map<String, DeviceInfoForDataSaver>,
+  ) {
+    reuseDirectories = true
+    try {
+      initSaving(recordingName, deviceIdsWithInfo)
+    } finally {
+      reuseDirectories = false
+    }
+  }
+
+  private fun openDirectory(parent: DocumentFile?, name: String): DocumentFile? {
+    val existing =
+        if (reuseDirectories) parent?.findFile(name)?.takeIf { it.isDirectory } else null
+    return existing ?: parent?.createDirectory(name)
+  }
+
   @Suppress(
       "NestedBlockDepth",
       "ReturnCount",
@@ -228,10 +248,10 @@ class FileSystemDataSaver(
         return
       }
 
-      recordingDir = pickedDir?.createDirectory(recordingName)
+      recordingDir = openDirectory(pickedDir, recordingName)
 
       for ((deviceId, info) in deviceIdsWithInfo) {
-        val currentRecordingDir = recordingDir?.createDirectory(info.deviceName)
+        val currentRecordingDir = openDirectory(recordingDir, info.deviceName)
 
         if (recordingDir == null) {
           logState.addLogError(
