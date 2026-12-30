@@ -16,6 +16,7 @@ import com.wboelens.polarrecorder.managers.PolarManager
 import com.wboelens.polarrecorder.managers.PreferencesManager
 import com.wboelens.polarrecorder.managers.getDataFragment
 import com.wboelens.polarrecorder.services.RecordingState
+import com.wboelens.polarrecorder.state.ConnectionState
 import com.wboelens.polarrecorder.state.Device
 import com.wboelens.polarrecorder.state.DeviceState
 import com.wboelens.polarrecorder.state.LogEntry
@@ -39,11 +40,24 @@ class RecordingOrchestrator(
     private val clock: Clock = SystemClock(),
     private val schedulerProvider: SchedulerProvider = RxSchedulerProvider(),
     private val appInfoProvider: AppInfoProvider? = null,
+    private val snapshotStore: RecordingSnapshotStore? = null,
 ) {
   companion object {
     private const val RETRY_COUNT = 3L
     const val EVENT_LOG_DATA_TYPE = "EVENT_LOG"
+
+    // The Polar SDK normally reconnects by itself, these only kick in when that did not work
+    private const val RECONNECT_DELAY_MS = 60_000L
+    private const val STUCK_CONNECTING_DELAY_MS = 180_000L
+    private const val DEAD_STREAM_DELAY_MS = 30_000L
+    private const val SILENT_STREAM_DELAY_MS = 120_000L
+    private const val MAX_RETRY_DELAY_MS = 300_000L
+    private const val MAX_LOGGED_ATTEMPTS = 3
   }
+
+  private class Retry(var nextAt: Long, var attempts: Int = 0)
+
+  private val retries = mutableMapOf<String, Retry>()
 
   // Recording state (exposed as read-only)
   private val _recordingState = MutableStateFlow(RecordingState())
@@ -148,10 +162,139 @@ class RecordingOrchestrator(
             recordingStartTime = startTime,
         )
 
+    retries.clear()
+    saveSnapshot(selectedDevices.map { DeviceSnapshot.from(it) })
+
     // Start streams
     selectedDevices.forEach { device -> startStreamsForDevice(device) }
 
     return StartRecordingResult.Success
+  }
+
+  /** The recording that was interrupted by the app being killed, if any. */
+  fun getInterruptedRecording(): RecordingSnapshot? = snapshotStore?.load(clock.currentTimeMillis())
+
+  /**
+   * Continues an interrupted recording. The devices do not have to be connected yet, their streams
+   * are started by [handleDevicesChanged] as soon as they are.
+   */
+  fun resumeRecording(snapshot: RecordingSnapshot) {
+    if (_recordingState.value.isRecording) return
+
+    completedRecordingName = ""
+    _eventLogEntries.value = snapshot.events
+    _lastDataTimestamps.value = emptyMap()
+    _lastData.value =
+        snapshot.devices.associate { device ->
+          device.deviceId to device.toDevice().dataTypes.associateWith { null }
+        }
+    _recordingState.value =
+        RecordingState(
+            isRecording = true,
+            currentRecordingName = snapshot.recordingName,
+            recordingStartTime = snapshot.recordingStartTime,
+        )
+    retries.clear()
+    saveSnapshot(snapshot.devices)
+    logState.addLogError("Recording was interrupted, resuming ${snapshot.recordingName}")
+    snapshot.devices.forEach { polarManager.connectToDevice(it.deviceId) }
+  }
+
+  private var snapshotDevices: List<DeviceSnapshot> = emptyList()
+
+  private fun saveSnapshot(devices: List<DeviceSnapshot> = snapshotDevices) {
+    snapshotDevices = devices
+    val state = _recordingState.value
+    snapshotStore?.save(
+        RecordingSnapshot(
+            state.currentRecordingName,
+            state.recordingStartTime,
+            devices,
+            _eventLogEntries.value,
+        ),
+        clock.currentTimeMillis(),
+    )
+  }
+
+  /** Repairs lost connections and streams. Call periodically while recording. */
+  fun checkHealth() {
+    if (!_recordingState.value.isRecording) return
+    snapshotStore?.touch(clock.currentTimeMillis())
+
+    deviceState.allDevices.value
+        .filter { it.isSelected }
+        .forEach { device ->
+          val deviceId = device.info.deviceId
+          when (device.connectionState) {
+            ConnectionState.CONNECTED -> {
+              retries.remove("reconnect:$deviceId")
+              retries.remove("stuck:$deviceId")
+              checkStreams(device)
+            }
+            ConnectionState.CONNECTING,
+            ConnectionState.FETCHING_CAPABILITIES,
+            ConnectionState.FETCHING_SETTINGS -> {
+              forgetStreamRetries(deviceId)
+              retryIfDue("stuck:$deviceId", STUCK_CONNECTING_DELAY_MS, "Connecting to $deviceId is stuck") {
+                polarManager.disconnectDevice(deviceId)
+              }
+            }
+            else -> {
+              retries.remove("stuck:$deviceId")
+              forgetStreamRetries(deviceId)
+              retryIfDue("reconnect:$deviceId", RECONNECT_DELAY_MS, "Trying to reconnect to $deviceId") {
+                polarManager.connectToDevice(deviceId)
+              }
+            }
+          }
+        }
+  }
+
+  private fun checkStreams(device: Device) {
+    val deviceId = device.info.deviceId
+
+    // Streams that ended with an error while the device stayed connected
+    disposables[deviceId]?.let { streams ->
+      deviceState.getDeviceDataTypes(deviceId).forEach { dataType ->
+        val name = dataType.name.lowercase()
+        val key = "stream:$deviceId:$name"
+        if (streams[name]?.isDisposed != false) {
+          retryIfDue(key, DEAD_STREAM_DELAY_MS, "Restarting $dataType stream for $deviceId") {
+            streams[name] = startStreamForDevice(deviceId, dataType)
+          }
+        }
+      }
+    }
+
+    // Streams that look fine but do not deliver anything
+    val silentKey = "stream:$deviceId"
+    val previousData = lastSeenData[deviceId]
+    val latestData = _lastDataTimestamps.value[deviceId]
+    lastSeenData[deviceId] = latestData
+    if (latestData != null && latestData != previousData) {
+      retries.remove(silentKey)
+    }
+    retryIfDue(silentKey, SILENT_STREAM_DELAY_MS, "No data from $deviceId, restarting streams") {
+      disposables[deviceId]?.values?.forEach { it.dispose() }
+      startStreamsForDevice(device)
+    }
+  }
+
+  private val lastSeenData = mutableMapOf<String, Long?>()
+
+  private fun forgetStreamRetries(deviceId: String) {
+    retries.keys.removeAll { it == "stream:$deviceId" || it.startsWith("stream:$deviceId:") }
+  }
+
+  /** Runs [action] once [delay] has passed since the first call, then with increasing delays. */
+  private fun retryIfDue(key: String, delay: Long, message: String, action: () -> Unit) {
+    val now = clock.currentTimeMillis()
+    val retry = retries.getOrPut(key) { Retry(now + delay) }
+    if (now < retry.nextAt) return
+    retry.attempts++
+    retry.nextAt = now + (delay * (retry.attempts + 1)).coerceAtMost(maxOf(delay, MAX_RETRY_DELAY_MS))
+    if (retry.attempts <= MAX_LOGGED_ATTEMPTS) logState.addLogError(message, false)
+    action()
   }
 
   /** Stops the current recording session. */
@@ -161,6 +304,7 @@ class RecordingOrchestrator(
       return
     }
 
+    snapshotStore?.clear()
     logState.addLogMessage("Recording stopped")
 
     // Flush the log queue synchronously to ensure the "Recording stopped" message
@@ -199,6 +343,7 @@ class RecordingOrchestrator(
         )
 
     _eventLogEntries.value = entries + entry
+    saveSnapshot()
     saveEventLogEntry(entry)
     logState.addLogMessage("Event $newIndex marked")
   }
@@ -212,6 +357,7 @@ class RecordingOrchestrator(
     val updated = entries[entryIndex].copy(label = label)
     entries[entryIndex] = updated
     _eventLogEntries.value = entries
+    if (_recordingState.value.isRecording) saveSnapshot()
 
     saveEventLogEntry(updated)
   }
@@ -270,6 +416,8 @@ class RecordingOrchestrator(
   /** Cleanup resources (call on service destroy). */
   fun cleanup() {
     disposeAllStreams()
+    // The snapshot is kept, so a recording that was still running can be resumed
+    _recordingState.value = RecordingState(isRecording = false)
     dataSavers.asList().forEach { it.stopSaving() }
   }
 

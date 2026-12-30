@@ -148,6 +148,122 @@ class RecordingOrchestratorTest {
     every { polarManager.startStreaming(any(), any(), any()) } returns Flowable.never<Any>()
   }
 
+  // ==================== Recovery Tests ====================
+
+  class FakeSnapshotStore : RecordingSnapshotStore {
+    var snapshot: RecordingSnapshot? = null
+
+    override fun save(snapshot: RecordingSnapshot, now: Long) {
+      this.snapshot = snapshot
+    }
+
+    override fun touch(now: Long) = Unit
+
+    override fun load(now: Long) = snapshot
+
+    override fun clear() {
+      snapshot = null
+    }
+  }
+
+  @Nested
+  inner class Recovery {
+    private val store = FakeSnapshotStore()
+    private val allDevices = MutableStateFlow<List<Device>>(emptyList())
+
+    private fun newOrchestrator() =
+        RecordingOrchestrator(
+            polarManager,
+            deviceState,
+            logState,
+            preferencesManager,
+            dataSavers,
+            clock,
+            schedulerProvider,
+            appInfoProvider,
+            store,
+        )
+
+    private fun startWith(state: ConnectionState): RecordingOrchestrator {
+      setupValidRecordingConditions()
+      every { deviceState.allDevices } returns allDevices
+      val subject = newOrchestrator()
+      assertTrue(subject.startRecording("Night") is StartRecordingResult.Success)
+      allDevices.value = listOf(createDevice("DEVICE_001", connectionState = state))
+      return subject
+    }
+
+    private fun RecordingOrchestrator.runChecks(seconds: Int) {
+      repeat(seconds / 30) {
+        clock.time += 30_000
+        checkHealth()
+      }
+    }
+
+    @Test
+    fun `snapshot exists only while recording`() {
+      val subject = startWith(ConnectionState.CONNECTED)
+      assertEquals("Night", store.snapshot?.recordingName)
+      assertEquals(listOf("HR"), store.snapshot?.devices?.single()?.dataTypes)
+      subject.stopRecording()
+      assertEquals(null, store.snapshot)
+    }
+
+    @Test
+    fun `recording resumes in new process and streams once connected`() {
+      startWith(ConnectionState.CONNECTED).cleanup()
+      val restarted = newOrchestrator()
+      restarted.resumeRecording(restarted.getInterruptedRecording()!!)
+
+      assertEquals("Night", restarted.recordingState.value.currentRecordingName)
+      assertEquals(1000L, restarted.recordingState.value.recordingStartTime)
+      verify { polarManager.connectToDevice("DEVICE_001") }
+      verify(exactly = 1) { polarManager.startStreaming(any(), any(), any()) }
+      restarted.handleDevicesChanged(connectedDevicesFlow.value)
+      verify(exactly = 2) { polarManager.startStreaming(any(), any(), any()) }
+    }
+
+    @Test
+    fun `lost device is reconnected and retries never stop`() {
+      val subject = startWith(ConnectionState.DISCONNECTED)
+      subject.runChecks(60)
+      verify(exactly = 0) { polarManager.connectToDevice(any()) }
+      subject.runChecks(30)
+      verify(exactly = 1) { polarManager.connectToDevice("DEVICE_001") }
+      subject.runChecks(8 * 3600)
+      verify(atLeast = 90) { polarManager.connectToDevice("DEVICE_001") }
+    }
+
+    @Test
+    fun `failed stream is restarted while device stays connected`() {
+      val subject = startWith(ConnectionState.CONNECTED)
+      subject.stopRecording()
+      every { polarManager.startStreaming(any(), any(), any()) } returns
+          Flowable.error<Any>(IllegalStateException("x"))
+      subject.startRecording("Night")
+      every { polarManager.startStreaming(any(), any(), any()) } returns Flowable.never<Any>()
+      subject.runChecks(60)
+      verify(exactly = 3) { polarManager.startStreaming(any(), any(), any()) }
+    }
+
+    @Test
+    fun `silent streams are restarted`() {
+      val subject = startWith(ConnectionState.CONNECTED)
+      subject.runChecks(120)
+      verify(exactly = 1) { polarManager.startStreaming(any(), any(), any()) }
+      subject.runChecks(30)
+      verify(exactly = 2) { polarManager.startStreaming(any(), any(), any()) }
+    }
+
+    @Test
+    fun `nothing is retried when not recording`() {
+      val subject = startWith(ConnectionState.DISCONNECTED)
+      subject.stopRecording()
+      subject.runChecks(600)
+      verify(exactly = 0) { polarManager.connectToDevice(any()) }
+    }
+  }
+
   // ==================== startRecording() Validation Tests ====================
 
   @Nested

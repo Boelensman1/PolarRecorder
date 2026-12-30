@@ -40,24 +40,26 @@ data class Device(
  */
 @Suppress("TooManyFunctions")
 class DeviceState {
-  companion object {
-    private const val SUBSCRIPTION_TIMEOUT_MS = 5000L
-  }
-
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
   private val _devices = MutableStateFlow<List<Device>>(emptyList())
   val allDevices: StateFlow<List<Device>> = _devices.asStateFlow()
 
+  // Eager because the recording code reads .value of these while no UI is subscribed
   val selectedDevices: StateFlow<List<Device>> =
       _devices
           .map { devices -> devices.filter { it.isSelected } }
-          .stateIn(scope, SharingStarted.WhileSubscribed(SUBSCRIPTION_TIMEOUT_MS), emptyList())
+          .stateIn(scope, SharingStarted.Eagerly, emptyList())
 
   val connectedDevices: StateFlow<List<Device>> =
       _devices
           .map { devices -> devices.filter { it.connectionState == ConnectionState.CONNECTED } }
-          .stateIn(scope, SharingStarted.WhileSubscribed(SUBSCRIPTION_TIMEOUT_MS), emptyList())
+          .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+  /** Adds a device that was in use before the app was restarted. */
+  fun restoreDevice(device: Device) {
+    _devices.value = _devices.value.filter { it.info.deviceId != device.info.deviceId } + device
+  }
 
   private val _batteryLevels = MutableStateFlow<Map<String, Int>>(emptyMap())
   val batteryLevels: StateFlow<Map<String, Int>> = _batteryLevels.asStateFlow()

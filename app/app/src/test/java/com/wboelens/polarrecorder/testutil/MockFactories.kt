@@ -30,6 +30,7 @@ object MockFactories {
       isConnectable: Boolean = true,
   ): PolarDeviceInfo = mockk {
     every { this@mockk.deviceId } returns deviceId
+    every { this@mockk.address } returns "00:00:00:00:00:00"
     every { this@mockk.name } returns name
     every { this@mockk.isConnectable } returns isConnectable
   }

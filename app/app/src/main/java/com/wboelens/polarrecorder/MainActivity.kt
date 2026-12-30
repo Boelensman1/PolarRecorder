@@ -1,15 +1,18 @@
 package com.wboelens.polarrecorder
 
+import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -19,6 +22,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.core.net.toUri
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
@@ -115,11 +119,18 @@ class MainActivity : ComponentActivity() {
 
     permissionManager = PermissionManager(this)
 
-    registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-      if (result.resultCode == RESULT_OK) {
-        fileSystemViewModel.handleDirectoryResult(this, result.data?.data)
-      }
-    }
+    val directoryPicker =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+          val uri = result.data?.data
+          if (result.resultCode == RESULT_OK && uri != null) {
+            fileSystemViewModel.handleDirectoryResult(this, uri)
+            dataSavers.fileSystem.configure(
+                preferencesManager.fileSystemDataSaverConfig.copy(baseDirectory = uri.toString())
+            )
+            dataSavers.fileSystem.enable()
+          }
+        }
+    if (savedInstanceState == null) requestMissingDirectoryAccess(directoryPicker)
 
     setContent {
       AppTheme {
@@ -231,6 +242,23 @@ class MainActivity : ComponentActivity() {
         }
       }
     }
+  }
+
+  /** Settings can be restored on another install, but access to the directory can not. */
+  private fun requestMissingDirectoryAccess(picker: ActivityResultLauncher<Intent>) {
+    val directory = preferencesManager.fileSystemDataSaverConfig.baseDirectory
+    if (!preferencesManager.fileSystemEnabled || directory.isEmpty()) return
+    val uri = directory.toUri()
+    if (contentResolver.persistedUriPermissions.any { it.uri == uri && it.isWritePermission }) {
+      return
+    }
+    val document =
+        DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
+    picker.launch(
+        fileSystemViewModel
+            .createDirectoryIntent()
+            .putExtra(DocumentsContract.EXTRA_INITIAL_URI, document)
+    )
   }
 
   override fun onStart() {
